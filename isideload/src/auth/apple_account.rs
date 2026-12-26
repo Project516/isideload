@@ -25,6 +25,14 @@ use sha2::{Digest, Sha256};
 use srp::{ClientVerifier, groups::G2048};
 use tracing::{debug, info, warn};
 
+/// GrandSlam answers -20970 to `init` requests that don't name the app they come from.
+const APP_NAME: &str = "isideload";
+/// "Possible environment mismatch": the anisette identity was refused. The answer
+/// for a given identity never changes, so only a new one can help.
+const IDENTITY_REFUSED: i64 = -29004;
+/// Apple accepts roughly one in twelve new identities, so forty fail about once in thirty sign-ins.
+const MAX_IDENTITIES: usize = 40;
+
 pub struct AppleAccount {
     pub email: String,
     pub spd: Option<plist::Dictionary>,
@@ -91,6 +99,24 @@ fn resync_sim(resp: &plist::Dictionary) -> Option<String> {
         plist::Value::String(s) => Some(s.clone()),
         _ => None,
     }
+}
+
+fn identity_refused(resp: &plist::Dictionary) -> bool {
+    resp.get("Status")
+        .and_then(plist::Value::as_dictionary)
+        .unwrap_or(resp)
+        .get("ec")
+        .and_then(plist::Value::as_signed_integer)
+        == Some(IDENTITY_REFUSED)
+}
+
+fn app_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "X-Apple-Client-App-Name",
+        HeaderValue::from_static(APP_NAME),
+    );
+    headers
 }
 
 impl AppleAccount {
@@ -333,38 +359,16 @@ impl AppleAccount {
     }
 
     async fn login_inner(&mut self, password: &str) -> Result<LoginState, Report> {
-        let anisette_data = self
-            .anisette_generator
-            .get_anisette_data(self.grandslam_client.clone())
-            .await
-            .context("Failed to get anisette data for login")?;
-
         let gs_service_url = self.grandslam_client.get_url("gsService")?;
         debug!("GrandSlam service URL: {}", gs_service_url);
-
-        let cpd = anisette_data.get_client_provided_data();
 
         let srp_client = srp::Client::<G2048, Sha256>::new_with_options(false);
         let a: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
         let a_pub = srp_client.compute_public_ephemeral(&a);
 
-        let mut raw_response = self
-            .send_init_request(&gs_service_url, &cpd, &a_pub)
+        let (raw_response, cpd) = self
+            .init_with_accepted_identity(&gs_service_url, &a_pub)
             .await?;
-
-        if let Some(sim) = resync_sim(&raw_response) {
-            debug!("Anisette resync required (hsc 434); syncing then retrying init");
-            let fresh_anisette = self
-                .anisette_generator
-                .resync(&sim)
-                .await
-                .context("Anisette resync failed")?;
-            let fresh_cpd = fresh_anisette.get_client_provided_data();
-            raw_response = self
-                .send_init_request(&gs_service_url, &fresh_cpd, &a_pub)
-                .await
-                .context("Failed to send resynced init request")?;
-        }
         let response = raw_response
             .check_grandslam_error()
             .context("GrandSlam error during initial login request")?;
@@ -427,7 +431,7 @@ impl AppleAccount {
 
         debug!("Sending proof login request");
 
-        let mut close_headers = HeaderMap::new();
+        let mut close_headers = app_headers();
         close_headers.insert("Connection", HeaderValue::from_static("close"));
 
         let response2 = self
@@ -613,6 +617,51 @@ impl AppleAccount {
         Ok(app_token)
     }
 
+    /// Sends `init`, replacing the anisette identity while Apple refuses it. Returns the
+    /// last response with the client data it was sent with.
+    async fn init_with_accepted_identity(
+        &mut self,
+        gs_service_url: &str,
+        a_pub: &[u8],
+    ) -> Result<(Dictionary, Dictionary), Report> {
+        let mut identities = 1;
+        loop {
+            let mut cpd = self
+                .anisette_generator
+                .get_anisette_data(self.grandslam_client.clone())
+                .await
+                .context("Failed to get anisette data for login")?
+                .get_client_provided_data();
+            let mut response = self.send_init_request(gs_service_url, &cpd, a_pub).await?;
+
+            if let Some(sim) = resync_sim(&response) {
+                debug!("Anisette resync required (hsc 434); syncing then retrying init");
+                cpd = self
+                    .anisette_generator
+                    .resync(&sim)
+                    .await
+                    .context("Anisette resync failed")?
+                    .get_client_provided_data();
+                response = self
+                    .send_init_request(gs_service_url, &cpd, a_pub)
+                    .await
+                    .context("Failed to send resynced init request")?;
+            }
+
+            if !identity_refused(&response) || identities == MAX_IDENTITIES {
+                return Ok((response, cpd));
+            }
+            info!(
+                "Apple refused anisette identity {identities}/{MAX_IDENTITIES}, trying a new one"
+            );
+            identities += 1;
+            self.anisette_generator
+                .replace_identity(&self.grandslam_client)
+                .await
+                .context("Failed to replace the refused anisette identity")?;
+        }
+    }
+
     async fn send_init_request(
         &mut self,
         gs_service_url: &str,
@@ -638,7 +687,12 @@ impl AppleAccount {
 
         Ok(self
             .grandslam_client
-            .plist_request(gs_service_url, &req1, None, self.err_429_retries)
+            .plist_request(
+                gs_service_url,
+                &req1,
+                Some(app_headers()),
+                self.err_429_retries,
+            )
             .await
             .context("Failed to send initial login request")?)
     }

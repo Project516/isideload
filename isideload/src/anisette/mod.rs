@@ -183,6 +183,12 @@ impl AnisetteDataGenerator {
         }
     }
 
+    /// Discard the current identity and provision a new one.
+    pub async fn replace_identity(&mut self, gs: &Arc<GrandSlam>) -> Result<(), Report> {
+        self.data = None;
+        self.provider.write().await.provision(gs, true).await
+    }
+
     pub async fn get_client_info(&self) -> Result<AnisetteClientInfo, Report> {
         let provider = self.provider.read().await;
         provider.get_client_info().await
